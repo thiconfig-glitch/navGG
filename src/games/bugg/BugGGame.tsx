@@ -1,0 +1,1096 @@
+import { useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { Bot, Copy, Check, Wifi, Crosshair } from 'lucide-react';
+import { buildTacticalArena, type BoxCollider } from './map';
+import {
+  WEAPONS,
+  WEAPON_ORDER,
+  createWeaponViewModel,
+  type WeaponId,
+} from './weapons';
+import { soundEngine } from './sound';
+import { BugGNetwork } from './network';
+import './BugG.css';
+
+interface KillFeedEntry {
+  id: number;
+  killer: string;
+  victim: string;
+  weapon: string;
+  headshot: boolean;
+}
+
+interface ScoreRow {
+  id: string;
+  name: string;
+  kills: number;
+  deaths: number;
+  isBot?: boolean;
+}
+
+interface OperatorEntity {
+  id: string;
+  name: string;
+  group: THREE.Group;
+  headMesh: THREE.Mesh;
+  bodyMesh: THREE.Mesh;
+  hp: number;
+  kills: number;
+  deaths: number;
+  isBot: boolean;
+  // Bot AI fields
+  velocity: THREE.Vector3;
+  nextDecisionAt: number;
+  strafeDir: number;
+  nextShotAt: number;
+  respawnAt: number;
+}
+
+function createOperatorMesh(id: string, colorHex: number): {
+  group: THREE.Group;
+  headMesh: THREE.Mesh;
+  bodyMesh: THREE.Mesh;
+} {
+  const group = new THREE.Group();
+
+  const bodyMat = new THREE.MeshStandardMaterial({
+    color: colorHex,
+    roughness: 0.55,
+    metalness: 0.2,
+  });
+  const vestMat = new THREE.MeshStandardMaterial({
+    color: 0x1e2430,
+    roughness: 0.7,
+  });
+  const headMat = new THREE.MeshStandardMaterial({
+    color: 0xd9b391,
+    roughness: 0.6,
+  });
+  const helmetMat = new THREE.MeshStandardMaterial({
+    color: 0x222936,
+    roughness: 0.4,
+    metalness: 0.4,
+  });
+
+  const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.15, 0.45), bodyMat);
+  bodyMesh.position.y = 0.9;
+  bodyMesh.castShadow = true;
+  bodyMesh.userData = { entityId: id, isHead: false };
+
+  const vest = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.65, 0.5), vestMat);
+  vest.position.y = 1.05;
+  vest.castShadow = true;
+  vest.userData = { entityId: id, isHead: false };
+
+  const headMesh = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.42, 0.42), headMat);
+  headMesh.position.y = 1.72;
+  headMesh.castShadow = true;
+  headMesh.userData = { entityId: id, isHead: true };
+
+  const helmet = new THREE.Mesh(new THREE.BoxGeometry(0.47, 0.22, 0.47), helmetMat);
+  helmet.position.y = 1.86;
+  helmet.userData = { entityId: id, isHead: true };
+
+  // Held rifle silhouette
+  const gun = new THREE.Mesh(
+    new THREE.BoxGeometry(0.1, 0.12, 0.75),
+    new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.7, roughness: 0.3 })
+  );
+  gun.position.set(0.32, 1.25, -0.35);
+
+  group.add(bodyMesh, vest, headMesh, helmet, gun);
+  return { group, headMesh, bodyMesh };
+}
+
+function resolveCircleCollisions(
+  pos: THREE.Vector3,
+  radius: number,
+  colliders: BoxCollider[]
+): boolean {
+  let grounded = false;
+  for (const c of colliders) {
+    // Check vertical overlap with player body (feet at pos.y - 1.65, head at pos.y + 0.15)
+    const feetY = pos.y - 1.65;
+    const headY = pos.y + 0.15;
+    if (headY <= c.minY || feetY >= c.maxY) continue;
+
+    // Stand on top of crate/platform if feet are near maxY
+    if (feetY >= c.maxY - 0.35 && pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
+      pos.y = c.maxY + 1.65;
+      grounded = true;
+      continue;
+    }
+
+    const closestX = Math.max(c.minX, Math.min(pos.x, c.maxX));
+    const closestZ = Math.max(c.minZ, Math.min(pos.z, c.maxZ));
+    const dx = pos.x - closestX;
+    const dz = pos.z - closestZ;
+    const distSq = dx * dx + dz * dz;
+    if (distSq < radius * radius) {
+      const dist = Math.sqrt(distSq) || 0.0001;
+      const push = radius - dist;
+      pos.x += (dx / dist) * push;
+      pos.z += (dz / dist) * push;
+    }
+  }
+  return grounded;
+}
+
+export default function BugGGame() {
+  const mountRef = useRef<HTMLDivElement>(null);
+
+  // Lobby & Mode state
+  const [locked, setLocked] = useState(false);
+  const [mode, setMode] = useState<'bots' | 'online'>('bots');
+  const [playerName, setPlayerName] = useState(() => `Player${Math.floor(100 + Math.random() * 899)}`);
+  const [roomCode, setRoomCode] = useState('BUGG-101');
+  const [copied, setCopied] = useState(false);
+  const [peerCount, setPeerCount] = useState(0);
+
+  // HUD state
+  const [hp, setHp] = useState(100);
+  const [armor, setArmor] = useState(100);
+  const [activeWeapon, setActiveWeapon] = useState<WeaponId>('ak47');
+  const [ammoState, setAmmoState] = useState<Record<WeaponId, { mag: number; reserve: number }>>({
+    ak47: { mag: WEAPONS.ak47.magSize, reserve: WEAPONS.ak47.reserveMax },
+    awp: { mag: WEAPONS.awp.magSize, reserve: WEAPONS.awp.reserveMax },
+    deagle: { mag: WEAPONS.deagle.magSize, reserve: WEAPONS.deagle.reserveMax },
+  });
+  const [reloading, setReloading] = useState(false);
+  const [isScoped, setIsScoped] = useState(false);
+  const [hitmarker, setHitmarker] = useState<'none' | 'body' | 'head'>('none');
+  const [hurtFlash, setHurtFlash] = useState(false);
+  const [killFeed, setKillFeed] = useState<KillFeedEntry[]>([]);
+  const [showScoreboard, setShowScoreboard] = useState(false);
+  const [scores, setScores] = useState<ScoreRow[]>([]);
+
+  // Mutable refs for game loop access
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const playerNameRef = useRef(playerName);
+  playerNameRef.current = playerName;
+  const networkRef = useRef<BugGNetwork | null>(null);
+  const gameActionsRef = useRef<{
+    requestLock: () => void;
+    syncMode: () => void;
+  } | null>(null);
+
+  useEffect(() => {
+    const container = mountRef.current;
+    if (!container) return;
+
+    // Renderer
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.15;
+    container.appendChild(renderer.domElement);
+
+    // Scene & Camera
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(
+      75,
+      container.clientWidth / container.clientHeight,
+      0.08,
+      180
+    );
+    scene.add(camera);
+
+    // Build Arena
+    const arena = buildTacticalArena(scene);
+
+    // Viewmodels
+    const viewModelAnchor = new THREE.Group();
+    camera.add(viewModelAnchor);
+    const viewModels: Record<WeaponId, { group: THREE.Group; muzzlePoint: THREE.Object3D }> = {
+      ak47: createWeaponViewModel('ak47'),
+      awp: createWeaponViewModel('awp'),
+      deagle: createWeaponViewModel('deagle'),
+    };
+    for (const id of WEAPON_ORDER) {
+      viewModels[id].group.position.set(0.26, -0.24, -0.45);
+      viewModels[id].group.visible = id === 'ak47';
+      viewModelAnchor.add(viewModels[id].group);
+    }
+
+    const muzzleFlashLight = new THREE.PointLight(0xffaa44, 0, 8);
+    muzzleFlashLight.position.set(0.2, -0.1, -0.9);
+    camera.add(muzzleFlashLight);
+
+    // Player Physics State
+    const playerPos = arena.spawnPoints[0].clone();
+    const playerVel = new THREE.Vector3();
+    let yaw = -Math.PI * 0.25;
+    let pitch = 0;
+    let onGround = true;
+    let playerHp = 100;
+    let playerArmor = 100;
+    let playerKills = 0;
+    let playerDeaths = 0;
+
+    let currentWeapon: WeaponId = 'ak47';
+    const ammo = {
+      ak47: { mag: WEAPONS.ak47.magSize, reserve: WEAPONS.ak47.reserveMax },
+      awp: { mag: WEAPONS.awp.magSize, reserve: WEAPONS.awp.reserveMax },
+      deagle: { mag: WEAPONS.deagle.magSize, reserve: WEAPONS.deagle.reserveMax },
+    };
+    let isReloading = false;
+    let reloadEndAt = 0;
+    let lastShotAt = 0;
+    let isMouseDown = false;
+    let isAds = false;
+    let recoilOffset = 0;
+    let bobPhase = 0;
+
+    // Entities (Bots + Remote Peers)
+    const entities = new Map<string, OperatorEntity>();
+    const tracers: Array<{ line: THREE.Line; expiresAt: number }> = [];
+    const sparks: Array<{ mesh: THREE.Mesh; vel: THREE.Vector3; expiresAt: number }> = [];
+
+    const pushKillFeed = (killer: string, victim: string, weapon: string, headshot: boolean) => {
+      const entry: KillFeedEntry = {
+        id: Date.now() + Math.random(),
+        killer,
+        victim,
+        weapon,
+        headshot,
+      };
+      setKillFeed((prev) => [entry, ...prev].slice(0, 5));
+    };
+
+    const refreshScoreboard = () => {
+      const rows: ScoreRow[] = [
+        {
+          id: 'local',
+          name: playerNameRef.current,
+          kills: playerKills,
+          deaths: playerDeaths,
+        },
+      ];
+      entities.forEach((ent) => {
+        rows.push({
+          id: ent.id,
+          name: ent.name,
+          kills: ent.kills,
+          deaths: ent.deaths,
+          isBot: ent.isBot,
+        });
+      });
+      rows.sort((a, b) => b.kills - a.kills);
+      setScores(rows);
+    };
+
+    const spawnBots = () => {
+      // Remove existing bots
+      entities.forEach((ent, id) => {
+        if (ent.isBot) {
+          scene.remove(ent.group);
+          entities.delete(id);
+        }
+      });
+
+      if (modeRef.current !== 'bots') {
+        refreshScoreboard();
+        return;
+      }
+
+      const botNames = ['BOT_Alpha', 'BOT_Viper', 'BOT_Ghost', 'BOT_Kobra'];
+      botNames.forEach((name, idx) => {
+        const id = `bot-${idx}`;
+        const { group, headMesh, bodyMesh } = createOperatorMesh(id, 0xb91c1c);
+        const sp = arena.spawnPoints[(idx + 1) % arena.spawnPoints.length];
+        group.position.set(sp.x, sp.y - 1.65, sp.z);
+        scene.add(group);
+        entities.set(id, {
+          id,
+          name,
+          group,
+          headMesh,
+          bodyMesh,
+          hp: 100,
+          kills: 0,
+          deaths: 0,
+          isBot: true,
+          velocity: new THREE.Vector3(),
+          nextDecisionAt: 0,
+          strafeDir: idx % 2 === 0 ? 1 : -1,
+          nextShotAt: performance.now() + 1500 + idx * 400,
+          respawnAt: 0,
+        });
+      });
+      refreshScoreboard();
+    };
+
+    // Network setup
+    const net = new BugGNetwork();
+    networkRef.current = net;
+
+    const connectOnline = () => {
+      entities.forEach((ent, id) => {
+        scene.remove(ent.group);
+        entities.delete(id);
+      });
+
+      net.connect(roomCode, {
+        onPeerJoin: (peerId) => {
+          setPeerCount((c) => c + 1);
+          const { group, headMesh, bodyMesh } = createOperatorMesh(peerId, 0x0284c7);
+          scene.add(group);
+          entities.set(peerId, {
+            id: peerId,
+            name: `Operador_${peerId.slice(0, 4)}`,
+            group,
+            headMesh,
+            bodyMesh,
+            hp: 100,
+            kills: 0,
+            deaths: 0,
+            isBot: false,
+            velocity: new THREE.Vector3(),
+            nextDecisionAt: 0,
+            strafeDir: 1,
+            nextShotAt: 0,
+            respawnAt: 0,
+          });
+          refreshScoreboard();
+        },
+        onPeerLeave: (peerId) => {
+          setPeerCount((c) => Math.max(0, c - 1));
+          const ent = entities.get(peerId);
+          if (ent) {
+            scene.remove(ent.group);
+            entities.delete(peerId);
+          }
+          refreshScoreboard();
+        },
+        onState: (peerId, state) => {
+          let ent = entities.get(peerId);
+          if (!ent) {
+            const { group, headMesh, bodyMesh } = createOperatorMesh(peerId, 0x0284c7);
+            scene.add(group);
+            ent = {
+              id: peerId,
+              name: state.name,
+              group,
+              headMesh,
+              bodyMesh,
+              hp: state.hp,
+              kills: state.kills,
+              deaths: state.deaths,
+              isBot: false,
+              velocity: new THREE.Vector3(),
+              nextDecisionAt: 0,
+              strafeDir: 1,
+              nextShotAt: 0,
+              respawnAt: 0,
+            };
+            entities.set(peerId, ent);
+          }
+          ent.name = state.name;
+          ent.hp = state.hp;
+          ent.kills = state.kills;
+          ent.deaths = state.deaths;
+          ent.group.visible = state.hp > 0;
+          ent.group.position.set(state.x, state.y - 1.65, state.z);
+          ent.group.rotation.y = state.yaw;
+        },
+        onShot: (_peerId, shot) => {
+          const origin = new THREE.Vector3(shot.ox, shot.oy, shot.oz);
+          const dir = new THREE.Vector3(shot.dx, shot.dy, shot.dz);
+          spawnTracer(origin, origin.clone().addScaledVector(dir, 45), WEAPONS[shot.weapon].tracerColor);
+        },
+        onHit: (hit) => {
+          if (hit.targetId === 'all' || hit.targetId === 'local') {
+            applyLocalDamage(hit.damage, hit.attackerName, WEAPONS[hit.weapon].name, hit.headshot);
+          }
+        },
+      });
+    };
+
+    const syncMode = () => {
+      if (modeRef.current === 'bots') {
+        net.disconnect();
+        setPeerCount(0);
+        spawnBots();
+      } else {
+        spawnBots(); // clears bots
+        connectOnline();
+      }
+    };
+
+    spawnBots();
+
+    gameActionsRef.current = {
+      requestLock: () => {
+        renderer.domElement.requestPointerLock();
+      },
+      syncMode,
+    };
+
+    // Visual effects helpers
+    const spawnTracer = (start: THREE.Vector3, end: THREE.Vector3, color: number) => {
+      const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
+      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.85 });
+      const line = new THREE.Line(geo, mat);
+      scene.add(line);
+      tracers.push({ line, expiresAt: performance.now() + 75 });
+    };
+
+    const spawnSparks = (pos: THREE.Vector3, color: number) => {
+      for (let i = 0; i < 6; i++) {
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(0.05, 0.05, 0.05),
+          new THREE.MeshBasicMaterial({ color })
+        );
+        mesh.position.copy(pos);
+        scene.add(mesh);
+        sparks.push({
+          mesh,
+          vel: new THREE.Vector3(
+            (Math.random() - 0.5) * 6,
+            Math.random() * 4 + 1,
+            (Math.random() - 0.5) * 6
+          ),
+          expiresAt: performance.now() + 260,
+        });
+      }
+    };
+
+    const applyLocalDamage = (
+      dmg: number,
+      attackerName: string,
+      weaponName: string,
+      headshot: boolean
+    ) => {
+      if (playerHp <= 0) return;
+      soundEngine.playHurt();
+      setHurtFlash(true);
+      setTimeout(() => setHurtFlash(false), 180);
+
+      const absorbed = Math.min(playerArmor, Math.floor(dmg * 0.35));
+      playerArmor = Math.max(0, playerArmor - absorbed);
+      playerHp = Math.max(0, playerHp - (dmg - absorbed));
+      setHp(playerHp);
+      setArmor(playerArmor);
+
+      if (playerHp <= 0) {
+        playerDeaths += 1;
+        pushKillFeed(attackerName, playerNameRef.current, weaponName, headshot);
+        refreshScoreboard();
+        // Respawn after brief delay
+        setTimeout(() => {
+          const sp = arena.spawnPoints[Math.floor(Math.random() * arena.spawnPoints.length)];
+          playerPos.copy(sp);
+          playerHp = 100;
+          playerArmor = 100;
+          setHp(100);
+          setArmor(100);
+        }, 1200);
+      }
+    };
+
+    const switchWeapon = (id: WeaponId) => {
+      if (currentWeapon === id) return;
+      isReloading = false;
+      setReloading(false);
+      isAds = false;
+      setIsScoped(false);
+      viewModels[currentWeapon].group.visible = false;
+      currentWeapon = id;
+      viewModels[currentWeapon].group.visible = true;
+      setActiveWeapon(id);
+    };
+
+    const startReload = () => {
+      const spec = WEAPONS[currentWeapon];
+      const st = ammo[currentWeapon];
+      if (isReloading || st.mag >= spec.magSize || st.reserve <= 0) return;
+      isReloading = true;
+      reloadEndAt = performance.now() + spec.reloadMs;
+      setReloading(true);
+      isAds = false;
+      setIsScoped(false);
+      soundEngine.playReload();
+    };
+
+    const fireWeapon = () => {
+      const now = performance.now();
+      const spec = WEAPONS[currentWeapon];
+      if (isReloading) return;
+      if (now - lastShotAt < spec.fireRateMs) return;
+
+      const st = ammo[currentWeapon];
+      if (st.mag <= 0) {
+        startReload();
+        return;
+      }
+
+      lastShotAt = now;
+      st.mag -= 1;
+      setAmmoState({
+        ak47: { ...ammo.ak47 },
+        awp: { ...ammo.awp },
+        deagle: { ...ammo.deagle },
+      });
+
+      soundEngine.playShot(currentWeapon);
+      muzzleFlashLight.intensity = 10;
+      recoilOffset = Math.min(0.16, recoilOffset + spec.recoilKick);
+      pitch = Math.min(Math.PI / 2 - 0.05, pitch + spec.recoilKick * 0.45);
+
+      // Raycast from camera center with spread
+      const speed = Math.hypot(playerVel.x, playerVel.z);
+      const spread = (speed > 1 ? spec.moveSpread : spec.baseSpread) * (isAds ? 0.35 : 1);
+      const dir = new THREE.Vector3(
+        (Math.random() - 0.5) * spread,
+        (Math.random() - 0.5) * spread,
+        -1
+      )
+        .normalize()
+        .applyQuaternion(camera.quaternion);
+
+      const raycaster = new THREE.Raycaster(camera.position.clone(), dir, 0.1, 140);
+      const wallHits = raycaster.intersectObjects(arena.wallMeshes, false);
+      const wallDist = wallHits.length > 0 ? wallHits[0].distance : 140;
+
+      // Collect target meshes
+      const targetMeshes: THREE.Object3D[] = [];
+      entities.forEach((ent) => {
+        if (ent.hp > 0 && ent.group.visible) {
+          targetMeshes.push(ent.headMesh, ent.bodyMesh);
+        }
+      });
+
+      const targetHits = raycaster.intersectObjects(targetMeshes, false);
+      const muzzleWorld = new THREE.Vector3();
+      viewModels[currentWeapon].muzzlePoint.getWorldPosition(muzzleWorld);
+
+      let endPoint = camera.position.clone().addScaledVector(dir, wallDist);
+
+      if (targetHits.length > 0 && targetHits[0].distance < wallDist) {
+        const hit = targetHits[0];
+        endPoint = hit.point.clone();
+        const { entityId, isHead } = hit.object.userData as {
+          entityId: string;
+          isHead: boolean;
+        };
+        const ent = entities.get(entityId);
+        if (ent) {
+          const dmg = Math.round(spec.damage * (isHead ? spec.headshotMult : 1));
+          soundEngine.playHit(isHead);
+          setHitmarker(isHead ? 'head' : 'body');
+          setTimeout(() => setHitmarker('none'), 140);
+          spawnSparks(hit.point, isHead ? 0xff3b30 : 0xfacc15);
+
+          if (ent.isBot) {
+            ent.hp -= dmg;
+            if (ent.hp <= 0) {
+              ent.hp = 0;
+              ent.deaths += 1;
+              ent.group.visible = false;
+              ent.respawnAt = now + 2600;
+              playerKills += 1;
+              pushKillFeed(playerNameRef.current, ent.name, spec.name, isHead);
+              refreshScoreboard();
+            }
+          } else {
+            networkRef.current?.broadcastHit({
+              targetId: 'local',
+              attackerId: 'peer',
+              attackerName: playerNameRef.current,
+              damage: dmg,
+              headshot: isHead,
+              weapon: currentWeapon,
+            });
+          }
+        }
+      } else if (wallHits.length > 0) {
+        spawnSparks(wallHits[0].point, 0xfbbf24);
+      }
+
+      spawnTracer(muzzleWorld, endPoint, spec.tracerColor);
+
+      if (modeRef.current === 'online') {
+        networkRef.current?.broadcastShot({
+          fromName: playerNameRef.current,
+          ox: muzzleWorld.x,
+          oy: muzzleWorld.y,
+          oz: muzzleWorld.z,
+          dx: dir.x,
+          dy: dir.y,
+          dz: dir.z,
+          weapon: currentWeapon,
+        });
+      }
+    };
+
+    // Input listeners
+    const keys = new Set<string>();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      keys.add(e.code);
+      if (e.code === 'Digit1') switchWeapon('ak47');
+      if (e.code === 'Digit2') switchWeapon('awp');
+      if (e.code === 'Digit3') switchWeapon('deagle');
+      if (e.code === 'KeyR') startReload();
+      if (e.code === 'Tab') {
+        e.preventDefault();
+        setShowScoreboard(true);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      keys.delete(e.code);
+      if (e.code === 'Tab') setShowScoreboard(false);
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      const sens = isAds && WEAPONS[currentWeapon].isSniper ? 0.0008 : 0.0021;
+      yaw -= e.movementX * sens;
+      pitch = Math.max(
+        -Math.PI / 2 + 0.05,
+        Math.min(Math.PI / 2 - 0.05, pitch - e.movementY * sens)
+      );
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      if (e.button === 0) {
+        isMouseDown = true;
+        fireWeapon();
+      } else if (e.button === 2) {
+        isAds = !isAds;
+        setIsScoped(isAds && WEAPONS[currentWeapon].isSniper);
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 0) isMouseDown = false;
+    };
+
+    const onPointerLockChange = () => {
+      const isNowLocked = document.pointerLockElement === renderer.domElement;
+      setLocked(isNowLocked);
+      if (!isNowLocked) {
+        isMouseDown = false;
+        keys.clear();
+      }
+    };
+
+    const onResize = () => {
+      if (!container) return;
+      camera.aspect = container.clientWidth / container.clientHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    window.addEventListener('resize', onResize);
+
+    // Main Animation Loop
+    let animId = 0;
+    let prevTime = performance.now();
+    let lastNetSend = 0;
+
+    const animate = (now: number) => {
+      animId = requestAnimationFrame(animate);
+      const dt = Math.min(0.05, (now - prevTime) / 1000);
+      prevTime = now;
+
+      // Finish reload
+      if (isReloading && now >= reloadEndAt) {
+        const spec = WEAPONS[currentWeapon];
+        const st = ammo[currentWeapon];
+        const needed = spec.magSize - st.mag;
+        const take = Math.min(needed, st.reserve);
+        st.mag += take;
+        st.reserve -= take;
+        isReloading = false;
+        setReloading(false);
+        setAmmoState({
+          ak47: { ...ammo.ak47 },
+          awp: { ...ammo.awp },
+          deagle: { ...ammo.deagle },
+        });
+      }
+
+      // Automatic fire
+      if (
+        isMouseDown &&
+        WEAPONS[currentWeapon].automatic &&
+        document.pointerLockElement === renderer.domElement
+      ) {
+        fireWeapon();
+      }
+
+      // Player Movement
+      if (document.pointerLockElement === renderer.domElement) {
+        const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
+        const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
+        const wish = new THREE.Vector3();
+
+        if (keys.has('KeyW')) wish.add(forward);
+        if (keys.has('KeyS')) wish.sub(forward);
+        if (keys.has('KeyD')) wish.add(right);
+        if (keys.has('KeyA')) wish.sub(right);
+        if (wish.lengthSq() > 0) wish.normalize();
+
+        const moveSpeed = keys.has('ShiftLeft') ? 4.2 : 8.4;
+        playerVel.x = wish.x * moveSpeed;
+        playerVel.z = wish.z * moveSpeed;
+
+        if (keys.has('Space') && onGround) {
+          playerVel.y = 7.4;
+          onGround = false;
+        }
+      } else {
+        playerVel.x *= 0.85;
+        playerVel.z *= 0.85;
+      }
+
+      playerVel.y -= 20 * dt;
+      playerPos.addScaledVector(playerVel, dt);
+
+      if (playerPos.y <= 1.65) {
+        playerPos.y = 1.65;
+        playerVel.y = 0;
+        onGround = true;
+      }
+
+      if (resolveCircleCollisions(playerPos, 0.45, arena.colliders)) {
+        playerVel.y = Math.max(0, playerVel.y);
+        onGround = true;
+      }
+
+      // Camera & Viewmodel
+      camera.position.copy(playerPos);
+      camera.rotation.order = 'YXZ';
+      camera.rotation.y = yaw;
+      camera.rotation.x = pitch;
+
+      const targetFov = isAds ? WEAPONS[currentWeapon].adsFov : 75;
+      if (Math.abs(camera.fov - targetFov) > 0.2) {
+        camera.fov += (targetFov - camera.fov) * 0.22;
+        camera.updateProjectionMatrix();
+      }
+
+      const horizSpeed = Math.hypot(playerVel.x, playerVel.z);
+      if (horizSpeed > 0.5 && onGround) bobPhase += dt * 10;
+      recoilOffset *= 0.82;
+      muzzleFlashLight.intensity *= 0.55;
+
+      const activeVm = viewModels[currentWeapon].group;
+      const targetX = isAds ? 0 : 0.26;
+      const targetY = isAds ? -0.18 : -0.24;
+      activeVm.visible = !(isAds && WEAPONS[currentWeapon].isSniper);
+      activeVm.position.x += (targetX + Math.sin(bobPhase * 0.5) * 0.008 - activeVm.position.x) * 0.2;
+      activeVm.position.y += (targetY + Math.abs(Math.cos(bobPhase)) * 0.01 - activeVm.position.y) * 0.2;
+      activeVm.position.z = -0.45 + recoilOffset;
+      activeVm.rotation.x = isReloading ? -0.55 : recoilOffset * 1.8;
+
+      // Update Bots AI
+      entities.forEach((ent) => {
+        if (!ent.isBot) return;
+        if (ent.hp <= 0) {
+          if (now >= ent.respawnAt) {
+            const sp = arena.spawnPoints[Math.floor(Math.random() * arena.spawnPoints.length)];
+            ent.group.position.set(sp.x, sp.y - 1.65, sp.z);
+            ent.hp = 100;
+            ent.group.visible = true;
+          }
+          return;
+        }
+
+        const botHead = ent.group.position.clone().add(new THREE.Vector3(0, 1.6, 0));
+        const toPlayer = playerPos.clone().sub(botHead);
+        const dist = toPlayer.length();
+        ent.group.rotation.y = Math.atan2(-toPlayer.x, -toPlayer.z);
+
+        if (now >= ent.nextDecisionAt) {
+          ent.strafeDir = Math.random() > 0.5 ? 1 : -1;
+          ent.nextDecisionAt = now + 900 + Math.random() * 1200;
+        }
+
+        // Move toward/strafe player
+        const dirFlat = new THREE.Vector3(toPlayer.x, 0, toPlayer.z).normalize();
+        const strafe = new THREE.Vector3(-dirFlat.z, 0, dirFlat.x).multiplyScalar(ent.strafeDir);
+        const moveVec = dist > 12 ? dirFlat.addScaledVector(strafe, 0.5) : strafe;
+        const botPos = ent.group.position.clone().add(new THREE.Vector3(0, 1.65, 0));
+        botPos.addScaledVector(moveVec.normalize(), 3.6 * dt);
+        resolveCircleCollisions(botPos, 0.45, arena.colliders);
+        ent.group.position.set(botPos.x, 0, botPos.z);
+
+        // Line of sight check & shoot
+        if (now >= ent.nextShotAt && dist < 38 && playerHp > 0) {
+          ent.nextShotAt = now + 950 + Math.random() * 750;
+          const ray = new THREE.Raycaster(botHead, toPlayer.clone().normalize(), 0.2, dist);
+          const blocked = ray.intersectObjects(arena.wallMeshes, false);
+          if (blocked.length === 0) {
+            spawnTracer(botHead, playerPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.6, -0.3, (Math.random() - 0.5) * 0.6)), 0xff453a);
+            if (Math.random() < 0.42) {
+              applyLocalDamage(14, ent.name, 'AK-47', false);
+            }
+          }
+        }
+      });
+
+      // Broadcast Online State at ~20Hz
+      if (modeRef.current === 'online' && now - lastNetSend > 50) {
+        lastNetSend = now;
+        networkRef.current?.broadcastState({
+          name: playerNameRef.current,
+          x: playerPos.x,
+          y: playerPos.y,
+          z: playerPos.z,
+          yaw,
+          weapon: currentWeapon,
+          hp: playerHp,
+          kills: playerKills,
+          deaths: playerDeaths,
+        });
+      }
+
+      // Cleanup tracers & sparks
+      for (let i = tracers.length - 1; i >= 0; i--) {
+        if (now >= tracers[i].expiresAt) {
+          scene.remove(tracers[i].line);
+          tracers[i].line.geometry.dispose();
+          tracers.splice(i, 1);
+        }
+      }
+      for (let i = sparks.length - 1; i >= 0; i--) {
+        const s = sparks[i];
+        s.vel.y -= 14 * dt;
+        s.mesh.position.addScaledVector(s.vel, dt);
+        if (now >= s.expiresAt) {
+          scene.remove(s.mesh);
+          s.mesh.geometry.dispose();
+          sparks.splice(i, 1);
+        }
+      }
+
+      renderer.render(scene, camera);
+    };
+
+    animId = requestAnimationFrame(animate);
+
+    return () => {
+      cancelAnimationFrame(animId);
+      net.disconnect();
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+      document.removeEventListener('pointerlockchange', onPointerLockChange);
+      window.removeEventListener('resize', onResize);
+      if (document.pointerLockElement === renderer.domElement) {
+        document.exitPointerLock();
+      }
+      renderer.dispose();
+      container.removeChild(renderer.domElement);
+    };
+  }, []);
+
+  const handleEnterMatch = () => {
+    gameActionsRef.current?.syncMode();
+    gameActionsRef.current?.requestLock();
+  };
+
+  const handleCopyRoom = () => {
+    void navigator.clipboard.writeText(roomCode);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  const curAmmo = ammoState[activeWeapon];
+
+  return (
+    <div className="bugg-root" onContextMenu={(e) => e.preventDefault()}>
+      <div className="bugg-canvas-mount" ref={mountRef} />
+
+      {isScoped && (
+        <div className="bugg-scope">
+          <div className="bugg-scope-line-h" />
+          <div className="bugg-scope-line-v" />
+          <div className="bugg-scope-dot" />
+        </div>
+      )}
+
+      {locked && !isScoped && (
+        <div className="bugg-crosshair">
+          <div className="ch-arm ch-top" />
+          <div className="ch-arm ch-bottom" />
+          <div className="ch-arm ch-left" />
+          <div className="ch-arm ch-right" />
+          <div className="ch-dot" />
+        </div>
+      )}
+
+      {hitmarker !== 'none' && (
+        <div className={`bugg-hitmarker ${hitmarker === 'head' ? 'headshot' : ''}`} />
+      )}
+
+      {hurtFlash && <div className="bugg-damage-vignette" />}
+
+      <div className="bugg-top-info">
+        <span className="bugg-pill">
+          {mode === 'bots' ? 'MODO: BOTS IA' : `ONLINE P2P • SALA: ${roomCode} (${peerCount + 1})`}
+        </span>
+      </div>
+
+      <div className="bugg-killfeed">
+        {killFeed.map((kf) => (
+          <div key={kf.id} className="kf-item">
+            <span>{kf.killer}</span>
+            <span style={{ color: '#94a3b8' }}>[{kf.weapon}]</span>
+            {kf.headshot && <span className="kf-hs">HS</span>}
+            <span style={{ color: '#f87171' }}>{kf.victim}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="bugg-hud-bottom">
+        <div className="hud-box">
+          <div className="hud-hp-row">
+            <div>
+              <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>VIDA</div>
+              <div className="hud-hp-val" style={{ color: hp <= 30 ? '#f87171' : '#fff' }}>
+                {hp}
+              </div>
+            </div>
+            <div>
+              <div style={{ fontSize: '0.7rem', color: '#94a3b8' }}>COLETE</div>
+              <div className="hud-hp-val" style={{ fontSize: '1.5rem', color: '#38bdf8' }}>
+                {armor}
+              </div>
+            </div>
+          </div>
+          <div className="hud-hp-bar">
+            <div className={`hud-hp-fill ${hp <= 30 ? 'low' : ''}`} style={{ width: `${hp}%` }} />
+          </div>
+        </div>
+
+        <div>
+          <div className="hud-weapons-strip">
+            {WEAPON_ORDER.map((id) => (
+              <div key={id} className={`hud-slot ${activeWeapon === id ? 'active' : ''}`}>
+                [{WEAPONS[id].slot}] {WEAPONS[id].name.split(' ')[0]}
+              </div>
+            ))}
+          </div>
+          <div className="hud-box">
+            <div className="hud-ammo-val">
+              {reloading ? (
+                <span style={{ fontSize: '1.25rem', color: '#fbbf24' }}>RECARREGANDO...</span>
+              ) : (
+                <>
+                  {curAmmo.mag}
+                  <span className="hud-ammo-reserve">/ {curAmmo.reserve}</span>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {showScoreboard && (
+        <div className="bugg-scoreboard">
+          <h3>PLACAR DA PARTIDA — BUGG</h3>
+          <table className="sb-table">
+            <thead>
+              <tr>
+                <th>Jogador</th>
+                <th>Abates (K)</th>
+                <th>Mortes (D)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {scores.map((row) => (
+                <tr key={row.id}>
+                  <td>
+                    {row.name} {row.isBot ? '🤖' : ''}
+                  </td>
+                  <td>{row.kills}</td>
+                  <td>{row.deaths}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {!locked && (
+        <div className="bugg-overlay">
+          <div className="bugg-lobby-card">
+            <div className="bugg-lobby-header">
+              <div>
+                <h2 className="bugg-lobby-title">BUGG • TACTICAL FPS</h2>
+                <div className="bugg-lobby-sub">Estilo CS / Point Blank em WebGL2</div>
+              </div>
+              <Crosshair size={28} color="#ff5a1f" />
+            </div>
+
+            <div className="bugg-mode-tabs">
+              <button
+                className={`mode-tab ${mode === 'bots' ? 'active' : ''}`}
+                onClick={() => setMode('bots')}
+              >
+                <Bot size={16} /> Treino com Bots
+              </button>
+              <button
+                className={`mode-tab ${mode === 'online' ? 'active' : ''}`}
+                onClick={() => setMode('online')}
+              >
+                <Wifi size={16} /> Online (Amigos P2P)
+              </button>
+            </div>
+
+            <label className="bugg-field">
+              <span>Seu Nickname</span>
+              <input
+                type="text"
+                maxLength={16}
+                value={playerName}
+                onChange={(e) => setPlayerName(e.target.value)}
+              />
+            </label>
+
+            {mode === 'online' && (
+              <label className="bugg-field">
+                <span>Código da Sala (envie o mesmo código pro seu amigo)</span>
+                <div className="room-row">
+                  <input
+                    type="text"
+                    value={roomCode}
+                    onChange={(e) => setRoomCode(e.target.value.toUpperCase())}
+                  />
+                  <button type="button" className="btn-secondary" onClick={handleCopyRoom}>
+                    {copied ? <Check size={15} color="#4ade80" /> : <Copy size={15} />}
+                  </button>
+                </div>
+              </label>
+            )}
+
+            <button className="bugg-play-btn" onClick={handleEnterMatch}>
+              ENTRAR NA PARTIDA
+            </button>
+
+            <div className="bugg-hint-foot">
+              Pressione <strong>ESC</strong> a qualquer momento para pausar ou trocar de modo.
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
