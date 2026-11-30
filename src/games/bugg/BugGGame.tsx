@@ -1,12 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { Bot, Copy, Check, Wifi, Crosshair } from 'lucide-react';
-import { buildTacticalArena, type BoxCollider } from './map';
+import {
+  buildTacticalArena,
+  spawnBulletDecal,
+  type BoxCollider,
+  type BulletDecal,
+} from './map';
+import { createPostProcessing, createTacticalSkybox } from './graphics';
 import {
   WEAPONS,
   WEAPON_ORDER,
+  WEAPON_SKINS,
   createWeaponViewModel,
   type WeaponId,
+  type WeaponSkinId,
 } from './weapons';
 import { soundEngine } from './sound';
 import { BugGNetwork } from './network';
@@ -28,6 +36,12 @@ interface ScoreRow {
   isBot?: boolean;
 }
 
+interface RadarBlip {
+  id: string;
+  rx: number; // -1..1 relative to radar
+  ry: number;
+}
+
 interface OperatorEntity {
   id: string;
   name: string;
@@ -38,12 +52,17 @@ interface OperatorEntity {
   kills: number;
   deaths: number;
   isBot: boolean;
-  // Bot AI fields
   velocity: THREE.Vector3;
   nextDecisionAt: number;
   strafeDir: number;
   nextShotAt: number;
   respawnAt: number;
+}
+
+interface ThrownGrenade {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  explodeAt: number;
 }
 
 function createOperatorMesh(id: string, colorHex: number): {
@@ -91,10 +110,9 @@ function createOperatorMesh(id: string, colorHex: number): {
   helmet.position.y = 1.86;
   helmet.userData = { entityId: id, isHead: true };
 
-  // Held rifle silhouette
   const gun = new THREE.Mesh(
     new THREE.BoxGeometry(0.1, 0.12, 0.75),
-    new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.7, roughness: 0.3 })
+    new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.75, roughness: 0.28 })
   );
   gun.position.set(0.32, 1.25, -0.35);
 
@@ -109,13 +127,17 @@ function resolveCircleCollisions(
 ): boolean {
   let grounded = false;
   for (const c of colliders) {
-    // Check vertical overlap with player body (feet at pos.y - 1.65, head at pos.y + 0.15)
     const feetY = pos.y - 1.65;
     const headY = pos.y + 0.15;
     if (headY <= c.minY || feetY >= c.maxY) continue;
 
-    // Stand on top of crate/platform if feet are near maxY
-    if (feetY >= c.maxY - 0.35 && pos.x > c.minX - radius && pos.x < c.maxX + radius && pos.z > c.minZ - radius && pos.z < c.maxZ + radius) {
+    if (
+      feetY >= c.maxY - 0.35 &&
+      pos.x > c.minX - radius &&
+      pos.x < c.maxX + radius &&
+      pos.z > c.minZ - radius &&
+      pos.z < c.maxZ + radius
+    ) {
       pos.y = c.maxY + 1.65;
       grounded = true;
       continue;
@@ -139,9 +161,9 @@ function resolveCircleCollisions(
 export default function BugGGame() {
   const mountRef = useRef<HTMLDivElement>(null);
 
-  // Lobby & Mode state
   const [locked, setLocked] = useState(false);
   const [mode, setMode] = useState<'bots' | 'online'>('bots');
+  const [skin, setSkin] = useState<WeaponSkinId>('neon');
   const [playerName, setPlayerName] = useState(() => `Player${Math.floor(100 + Math.random() * 899)}`);
   const [roomCode, setRoomCode] = useState('BUGG-101');
   const [copied, setCopied] = useState(false);
@@ -151,6 +173,7 @@ export default function BugGGame() {
   const [hp, setHp] = useState(100);
   const [armor, setArmor] = useState(100);
   const [activeWeapon, setActiveWeapon] = useState<WeaponId>('ak47');
+  const [grenadesLeft, setGrenadesLeft] = useState(2);
   const [ammoState, setAmmoState] = useState<Record<WeaponId, { mag: number; reserve: number }>>({
     ak47: { mag: WEAPONS.ak47.magSize, reserve: WEAPONS.ak47.reserveMax },
     awp: { mag: WEAPONS.awp.magSize, reserve: WEAPONS.awp.reserveMax },
@@ -163,23 +186,25 @@ export default function BugGGame() {
   const [killFeed, setKillFeed] = useState<KillFeedEntry[]>([]);
   const [showScoreboard, setShowScoreboard] = useState(false);
   const [scores, setScores] = useState<ScoreRow[]>([]);
+  const [radarBlips, setRadarBlips] = useState<RadarBlip[]>([]);
 
-  // Mutable refs for game loop access
   const modeRef = useRef(mode);
   modeRef.current = mode;
+  const skinRef = useRef(skin);
+  skinRef.current = skin;
   const playerNameRef = useRef(playerName);
   playerNameRef.current = playerName;
   const networkRef = useRef<BugGNetwork | null>(null);
   const gameActionsRef = useRef<{
     requestLock: () => void;
     syncMode: () => void;
+    rebuildWeapons: (skinId: WeaponSkinId) => void;
   } | null>(null);
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
-    // Renderer
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(container.clientWidth, container.clientHeight);
@@ -189,7 +214,6 @@ export default function BugGGame() {
     renderer.toneMappingExposure = 1.15;
     container.appendChild(renderer.domElement);
 
-    // Scene & Camera
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(
       75,
@@ -199,24 +223,40 @@ export default function BugGGame() {
     );
     scene.add(camera);
 
-    // Build Arena
+    createTacticalSkybox(renderer, scene);
+    const composer = createPostProcessing(
+      renderer,
+      scene,
+      camera,
+      container.clientWidth,
+      container.clientHeight
+    );
+
     const arena = buildTacticalArena(scene);
 
     // Viewmodels
     const viewModelAnchor = new THREE.Group();
     camera.add(viewModelAnchor);
-    const viewModels: Record<WeaponId, { group: THREE.Group; muzzlePoint: THREE.Object3D }> = {
-      ak47: createWeaponViewModel('ak47'),
-      awp: createWeaponViewModel('awp'),
-      deagle: createWeaponViewModel('deagle'),
-    };
-    for (const id of WEAPON_ORDER) {
-      viewModels[id].group.position.set(0.26, -0.24, -0.45);
-      viewModels[id].group.visible = id === 'ak47';
-      viewModelAnchor.add(viewModels[id].group);
-    }
 
-    const muzzleFlashLight = new THREE.PointLight(0xffaa44, 0, 8);
+    let viewModels: Record<
+      WeaponId,
+      { group: THREE.Group; muzzlePoint: THREE.Object3D; muzzleFlash: THREE.Mesh }
+    > = {
+      ak47: createWeaponViewModel('ak47', skinRef.current),
+      awp: createWeaponViewModel('awp', skinRef.current),
+      deagle: createWeaponViewModel('deagle', skinRef.current),
+    };
+
+    const mountViewModels = (activeId: WeaponId) => {
+      for (const id of WEAPON_ORDER) {
+        viewModels[id].group.position.set(0.26, -0.24, -0.45);
+        viewModels[id].group.visible = id === activeId;
+        viewModelAnchor.add(viewModels[id].group);
+      }
+    };
+    mountViewModels('ak47');
+
+    const muzzleFlashLight = new THREE.PointLight(0xffaa44, 0, 10);
     muzzleFlashLight.position.set(0.2, -0.1, -0.9);
     camera.add(muzzleFlashLight);
 
@@ -230,6 +270,7 @@ export default function BugGGame() {
     let playerArmor = 100;
     let playerKills = 0;
     let playerDeaths = 0;
+    let heGrenades = 2;
 
     let currentWeapon: WeaponId = 'ak47';
     const ammo = {
@@ -240,15 +281,17 @@ export default function BugGGame() {
     let isReloading = false;
     let reloadEndAt = 0;
     let lastShotAt = 0;
+    let muzzleFlashUntil = 0;
     let isMouseDown = false;
     let isAds = false;
     let recoilOffset = 0;
     let bobPhase = 0;
 
-    // Entities (Bots + Remote Peers)
     const entities = new Map<string, OperatorEntity>();
     const tracers: Array<{ line: THREE.Line; expiresAt: number }> = [];
     const sparks: Array<{ mesh: THREE.Mesh; vel: THREE.Vector3; expiresAt: number }> = [];
+    const decals: BulletDecal[] = [];
+    const grenades: ThrownGrenade[] = [];
 
     const pushKillFeed = (killer: string, victim: string, weapon: string, headshot: boolean) => {
       const entry: KillFeedEntry = {
@@ -284,7 +327,6 @@ export default function BugGGame() {
     };
 
     const spawnBots = () => {
-      // Remove existing bots
       entities.forEach((ent, id) => {
         if (ent.isBot) {
           scene.remove(ent.group);
@@ -324,7 +366,6 @@ export default function BugGGame() {
       refreshScoreboard();
     };
 
-    // Network setup
     const net = new BugGNetwork();
     networkRef.current = net;
 
@@ -416,7 +457,7 @@ export default function BugGGame() {
         setPeerCount(0);
         spawnBots();
       } else {
-        spawnBots(); // clears bots
+        spawnBots();
         connectOnline();
       }
     };
@@ -428,21 +469,31 @@ export default function BugGGame() {
         renderer.domElement.requestPointerLock();
       },
       syncMode,
+      rebuildWeapons: (skinId: WeaponSkinId) => {
+        for (const id of WEAPON_ORDER) {
+          viewModelAnchor.remove(viewModels[id].group);
+        }
+        viewModels = {
+          ak47: createWeaponViewModel('ak47', skinId),
+          awp: createWeaponViewModel('awp', skinId),
+          deagle: createWeaponViewModel('deagle', skinId),
+        };
+        mountViewModels(currentWeapon);
+      },
     };
 
-    // Visual effects helpers
     const spawnTracer = (start: THREE.Vector3, end: THREE.Vector3, color: number) => {
       const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
-      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.85 });
+      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 });
       const line = new THREE.Line(geo, mat);
       scene.add(line);
-      tracers.push({ line, expiresAt: performance.now() + 75 });
+      tracers.push({ line, expiresAt: performance.now() + 80 });
     };
 
-    const spawnSparks = (pos: THREE.Vector3, color: number) => {
-      for (let i = 0; i < 6; i++) {
+    const spawnSparks = (pos: THREE.Vector3, color: number, count = 7) => {
+      for (let i = 0; i < count; i++) {
         const mesh = new THREE.Mesh(
-          new THREE.BoxGeometry(0.05, 0.05, 0.05),
+          new THREE.BoxGeometry(0.055, 0.055, 0.055),
           new THREE.MeshBasicMaterial({ color })
         );
         mesh.position.copy(pos);
@@ -450,11 +501,11 @@ export default function BugGGame() {
         sparks.push({
           mesh,
           vel: new THREE.Vector3(
-            (Math.random() - 0.5) * 6,
-            Math.random() * 4 + 1,
-            (Math.random() - 0.5) * 6
+            (Math.random() - 0.5) * 7,
+            Math.random() * 5 + 1.5,
+            (Math.random() - 0.5) * 7
           ),
-          expiresAt: performance.now() + 260,
+          expiresAt: performance.now() + 300,
         });
       }
     };
@@ -480,14 +531,15 @@ export default function BugGGame() {
         playerDeaths += 1;
         pushKillFeed(attackerName, playerNameRef.current, weaponName, headshot);
         refreshScoreboard();
-        // Respawn after brief delay
         setTimeout(() => {
           const sp = arena.spawnPoints[Math.floor(Math.random() * arena.spawnPoints.length)];
           playerPos.copy(sp);
           playerHp = 100;
           playerArmor = 100;
+          heGrenades = 2;
           setHp(100);
           setArmor(100);
+          setGrenadesLeft(2);
         }, 1200);
       }
     };
@@ -516,6 +568,30 @@ export default function BugGGame() {
       soundEngine.playReload();
     };
 
+    const throwHeGrenade = () => {
+      if (heGrenades <= 0 || document.pointerLockElement !== renderer.domElement) return;
+      heGrenades -= 1;
+      setGrenadesLeft(heGrenades);
+
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.14, 10, 10),
+        new THREE.MeshStandardMaterial({
+          color: 0x365314,
+          emissive: 0xef4444,
+          emissiveIntensity: 0.7,
+        })
+      );
+      const dir = new THREE.Vector3(0, 0.22, -1).normalize().applyQuaternion(camera.quaternion);
+      mesh.position.copy(camera.position).addScaledVector(dir, 0.8);
+      scene.add(mesh);
+
+      grenades.push({
+        mesh,
+        vel: dir.multiplyScalar(17).add(new THREE.Vector3(0, 3.5, 0)),
+        explodeAt: performance.now() + 1450,
+      });
+    };
+
     const fireWeapon = () => {
       const now = performance.now();
       const spec = WEAPONS[currentWeapon];
@@ -537,11 +613,13 @@ export default function BugGGame() {
       });
 
       soundEngine.playShot(currentWeapon);
-      muzzleFlashLight.intensity = 10;
+      muzzleFlashLight.intensity = 12;
+      muzzleFlashUntil = now + 45;
+      viewModels[currentWeapon].muzzleFlash.visible = true;
+      viewModels[currentWeapon].muzzleFlash.rotation.z = Math.random() * Math.PI;
       recoilOffset = Math.min(0.16, recoilOffset + spec.recoilKick);
       pitch = Math.min(Math.PI / 2 - 0.05, pitch + spec.recoilKick * 0.45);
 
-      // Raycast from camera center with spread
       const speed = Math.hypot(playerVel.x, playerVel.z);
       const spread = (speed > 1 ? spec.moveSpread : spec.baseSpread) * (isAds ? 0.35 : 1);
       const dir = new THREE.Vector3(
@@ -556,7 +634,6 @@ export default function BugGGame() {
       const wallHits = raycaster.intersectObjects(arena.wallMeshes, false);
       const wallDist = wallHits.length > 0 ? wallHits[0].distance : 140;
 
-      // Collect target meshes
       const targetMeshes: THREE.Object3D[] = [];
       entities.forEach((ent) => {
         if (ent.hp > 0 && ent.group.visible) {
@@ -608,7 +685,12 @@ export default function BugGGame() {
           }
         }
       } else if (wallHits.length > 0) {
-        spawnSparks(wallHits[0].point, 0xfbbf24);
+        const wh = wallHits[0];
+        spawnSparks(wh.point, 0xfbbf24);
+        if (wh.face) {
+          const normal = wh.face.normal.clone().transformDirection(wh.object.matrixWorld);
+          spawnBulletDecal(scene, wh.point, normal, decals);
+        }
       }
 
       spawnTracer(muzzleWorld, endPoint, spec.tracerColor);
@@ -627,7 +709,6 @@ export default function BugGGame() {
       }
     };
 
-    // Input listeners
     const keys = new Set<string>();
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -635,6 +716,7 @@ export default function BugGGame() {
       if (e.code === 'Digit1') switchWeapon('ak47');
       if (e.code === 'Digit2') switchWeapon('awp');
       if (e.code === 'Digit3') switchWeapon('deagle');
+      if (e.code === 'Digit4' || e.code === 'KeyG') throwHeGrenade();
       if (e.code === 'KeyR') startReload();
       if (e.code === 'Tab') {
         e.preventDefault();
@@ -683,9 +765,12 @@ export default function BugGGame() {
 
     const onResize = () => {
       if (!container) return;
-      camera.aspect = container.clientWidth / container.clientHeight;
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      camera.aspect = w / h;
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(w, h);
+      composer.setSize(w, h);
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -696,17 +781,20 @@ export default function BugGGame() {
     document.addEventListener('pointerlockchange', onPointerLockChange);
     window.addEventListener('resize', onResize);
 
-    // Main Animation Loop
     let animId = 0;
     let prevTime = performance.now();
     let lastNetSend = 0;
+    let lastRadarUpdate = 0;
 
     const animate = (now: number) => {
       animId = requestAnimationFrame(animate);
       const dt = Math.min(0.05, (now - prevTime) / 1000);
       prevTime = now;
 
-      // Finish reload
+      if (now > muzzleFlashUntil) {
+        viewModels[currentWeapon].muzzleFlash.visible = false;
+      }
+
       if (isReloading && now >= reloadEndAt) {
         const spec = WEAPONS[currentWeapon];
         const st = ammo[currentWeapon];
@@ -723,7 +811,6 @@ export default function BugGGame() {
         });
       }
 
-      // Automatic fire
       if (
         isMouseDown &&
         WEAPONS[currentWeapon].automatic &&
@@ -732,7 +819,6 @@ export default function BugGGame() {
         fireWeapon();
       }
 
-      // Player Movement
       if (document.pointerLockElement === renderer.domElement) {
         const forward = new THREE.Vector3(-Math.sin(yaw), 0, -Math.cos(yaw));
         const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw));
@@ -771,7 +857,6 @@ export default function BugGGame() {
         onGround = true;
       }
 
-      // Camera & Viewmodel
       camera.position.copy(playerPos);
       camera.rotation.order = 'YXZ';
       camera.rotation.y = yaw;
@@ -797,6 +882,45 @@ export default function BugGGame() {
       activeVm.position.z = -0.45 + recoilOffset;
       activeVm.rotation.x = isReloading ? -0.55 : recoilOffset * 1.8;
 
+      // Update Grenades
+      for (let i = grenades.length - 1; i >= 0; i--) {
+        const g = grenades[i];
+        g.vel.y -= 18 * dt;
+        g.mesh.position.addScaledVector(g.vel, dt);
+        if (g.mesh.position.y < 0.15) {
+          g.mesh.position.y = 0.15;
+          g.vel.y *= -0.45;
+          g.vel.x *= 0.72;
+          g.vel.z *= 0.72;
+        }
+        if (now >= g.explodeAt) {
+          const expPos = g.mesh.position.clone();
+          soundEngine.playExplosion();
+          spawnSparks(expPos, 0xff6b2c, 18);
+          scene.remove(g.mesh);
+          g.mesh.geometry.dispose();
+          grenades.splice(i, 1);
+
+          entities.forEach((ent) => {
+            if (ent.hp <= 0 || !ent.isBot) return;
+            const d = ent.group.position.distanceTo(expPos);
+            if (d < 7.5) {
+              const dmg = Math.round(115 * (1 - d / 7.5));
+              ent.hp -= dmg;
+              if (ent.hp <= 0) {
+                ent.hp = 0;
+                ent.deaths += 1;
+                ent.group.visible = false;
+                ent.respawnAt = now + 2600;
+                playerKills += 1;
+                pushKillFeed(playerNameRef.current, ent.name, 'HE Grenade', false);
+                refreshScoreboard();
+              }
+            }
+          });
+        }
+      }
+
       // Update Bots AI
       entities.forEach((ent) => {
         if (!ent.isBot) return;
@@ -820,7 +944,6 @@ export default function BugGGame() {
           ent.nextDecisionAt = now + 900 + Math.random() * 1200;
         }
 
-        // Move toward/strafe player
         const dirFlat = new THREE.Vector3(toPlayer.x, 0, toPlayer.z).normalize();
         const strafe = new THREE.Vector3(-dirFlat.z, 0, dirFlat.x).multiplyScalar(ent.strafeDir);
         const moveVec = dist > 12 ? dirFlat.addScaledVector(strafe, 0.5) : strafe;
@@ -829,13 +952,16 @@ export default function BugGGame() {
         resolveCircleCollisions(botPos, 0.45, arena.colliders);
         ent.group.position.set(botPos.x, 0, botPos.z);
 
-        // Line of sight check & shoot
         if (now >= ent.nextShotAt && dist < 38 && playerHp > 0) {
           ent.nextShotAt = now + 950 + Math.random() * 750;
           const ray = new THREE.Raycaster(botHead, toPlayer.clone().normalize(), 0.2, dist);
           const blocked = ray.intersectObjects(arena.wallMeshes, false);
           if (blocked.length === 0) {
-            spawnTracer(botHead, playerPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.6, -0.3, (Math.random() - 0.5) * 0.6)), 0xff453a);
+            spawnTracer(
+              botHead,
+              playerPos.clone().add(new THREE.Vector3((Math.random() - 0.5) * 0.6, -0.3, (Math.random() - 0.5) * 0.6)),
+              0xff453a
+            );
             if (Math.random() < 0.42) {
               applyLocalDamage(14, ent.name, 'AK-47', false);
             }
@@ -843,7 +969,27 @@ export default function BugGGame() {
         }
       });
 
-      // Broadcast Online State at ~20Hz
+      // Update Radar (~12Hz)
+      if (now - lastRadarUpdate > 85) {
+        lastRadarUpdate = now;
+        const blips: RadarBlip[] = [];
+        const cosY = Math.cos(-yaw);
+        const sinY = Math.sin(-yaw);
+        entities.forEach((ent) => {
+          if (ent.hp <= 0) return;
+          const dx = ent.group.position.x - playerPos.x;
+          const dz = ent.group.position.z - playerPos.z;
+          const rx = (dx * cosY - dz * sinY) / 36;
+          const ry = (dx * sinY + dz * cosY) / 36;
+          const len = Math.hypot(rx, ry);
+          const clampedX = len > 0.9 ? (rx / len) * 0.9 : rx;
+          const clampedY = len > 0.9 ? (ry / len) * 0.9 : ry;
+          blips.push({ id: ent.id, rx: clampedX, ry: clampedY });
+        });
+        setRadarBlips(blips);
+      }
+
+      // Broadcast Online State
       if (modeRef.current === 'online' && now - lastNetSend > 50) {
         lastNetSend = now;
         networkRef.current?.broadcastState({
@@ -859,7 +1005,7 @@ export default function BugGGame() {
         });
       }
 
-      // Cleanup tracers & sparks
+      // Cleanup tracers, sparks, decals
       for (let i = tracers.length - 1; i >= 0; i--) {
         if (now >= tracers[i].expiresAt) {
           scene.remove(tracers[i].line);
@@ -877,8 +1023,15 @@ export default function BugGGame() {
           sparks.splice(i, 1);
         }
       }
+      for (let i = decals.length - 1; i >= 0; i--) {
+        if (now >= decals[i].expiresAt) {
+          scene.remove(decals[i].mesh);
+          decals[i].mesh.geometry.dispose();
+          decals.splice(i, 1);
+        }
+      }
 
-      renderer.render(scene, camera);
+      composer.render();
     };
 
     animId = requestAnimationFrame(animate);
@@ -896,6 +1049,7 @@ export default function BugGGame() {
       if (document.pointerLockElement === renderer.domElement) {
         document.exitPointerLock();
       }
+      composer.dispose();
       renderer.dispose();
       container.removeChild(renderer.domElement);
     };
@@ -903,6 +1057,7 @@ export default function BugGGame() {
 
   const handleEnterMatch = () => {
     gameActionsRef.current?.syncMode();
+    gameActionsRef.current?.rebuildWeapons(skin);
     gameActionsRef.current?.requestLock();
   };
 
@@ -943,6 +1098,20 @@ export default function BugGGame() {
       {hurtFlash && <div className="bugg-damage-vignette" />}
 
       <div className="bugg-top-info">
+        <div className="bugg-radar">
+          <div className="radar-ring" />
+          <div className="radar-player" />
+          {radarBlips.map((b) => (
+            <div
+              key={b.id}
+              className="radar-dot"
+              style={{
+                left: `${50 + b.rx * 46}%`,
+                top: `${50 + b.ry * 46}%`,
+              }}
+            />
+          ))}
+        </div>
         <span className="bugg-pill">
           {mode === 'bots' ? 'MODO: BOTS IA' : `ONLINE P2P • SALA: ${roomCode} (${peerCount + 1})`}
         </span>
@@ -987,6 +1156,7 @@ export default function BugGGame() {
                 [{WEAPONS[id].slot}] {WEAPONS[id].name.split(' ')[0]}
               </div>
             ))}
+            <div className="hud-slot">[4/G] HE x{grenadesLeft}</div>
           </div>
           <div className="hud-box">
             <div className="hud-ammo-val">
@@ -1035,7 +1205,7 @@ export default function BugGGame() {
             <div className="bugg-lobby-header">
               <div>
                 <h2 className="bugg-lobby-title">BUGG • TACTICAL FPS</h2>
-                <div className="bugg-lobby-sub">Estilo CS / Point Blank em WebGL2</div>
+                <div className="bugg-lobby-sub">WebGL2 • Bloom • Skins • Radar • Granadas</div>
               </div>
               <Crosshair size={28} color="#ff5a1f" />
             </div>
@@ -1065,6 +1235,22 @@ export default function BugGGame() {
               />
             </label>
 
+            <div className="bugg-field">
+              <span>Skin das Armas</span>
+              <div className="skin-row">
+                {(Object.keys(WEAPON_SKINS) as WeaponSkinId[]).map((sId) => (
+                  <button
+                    key={sId}
+                    type="button"
+                    className={`skin-chip ${skin === sId ? 'active' : ''}`}
+                    onClick={() => setSkin(sId)}
+                  >
+                    {WEAPON_SKINS[sId].name}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             {mode === 'online' && (
               <label className="bugg-field">
                 <span>Código da Sala (envie o mesmo código pro seu amigo)</span>
@@ -1086,7 +1272,7 @@ export default function BugGGame() {
             </button>
 
             <div className="bugg-hint-foot">
-              Pressione <strong>ESC</strong> a qualquer momento para pausar ou trocar de modo.
+              <strong>4 / G</strong> = Granada HE • <strong>ESC</strong> = Pausar / Trocar Skin
             </div>
           </div>
         </div>

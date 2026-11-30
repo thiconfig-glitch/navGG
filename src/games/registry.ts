@@ -25,6 +25,7 @@ export const BUILTIN_GAMES: GameEntry[] = [
       { key: 'Click Esq', action: 'Atirar' },
       { key: 'Click Dir', action: 'Mira / Zoom AWP' },
       { key: '1 / 2 / 3', action: 'AK-47 / AWP / Deagle' },
+      { key: '4 / G', action: 'Granada HE' },
       { key: 'R', action: 'Recarregar' },
       { key: 'Espaço', action: 'Pular' },
       { key: 'Shift', action: 'Andar devagar (precisão)' },

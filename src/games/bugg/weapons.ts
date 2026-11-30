@@ -1,6 +1,71 @@
 import * as THREE from 'three';
 
 export type WeaponId = 'ak47' | 'awp' | 'deagle';
+export type WeaponSkinId = 'default' | 'neon' | 'gold' | 'crimson' | 'arctic';
+
+export interface WeaponSkinSpec {
+  id: WeaponSkinId;
+  name: string;
+  primary: number;
+  secondary: number;
+  emissive: number;
+  emissiveIntensity: number;
+  metalness: number;
+  roughness: number;
+}
+
+export const WEAPON_SKINS: Record<WeaponSkinId, WeaponSkinSpec> = {
+  default: {
+    id: 'default',
+    name: 'Tactical Matte',
+    primary: 0x262b35,
+    secondary: 0x7c3f1d,
+    emissive: 0x000000,
+    emissiveIntensity: 0,
+    metalness: 0.78,
+    roughness: 0.32,
+  },
+  neon: {
+    id: 'neon',
+    name: 'Cyber Neon',
+    primary: 0x111827,
+    secondary: 0x06b6d4,
+    emissive: 0x22d3ee,
+    emissiveIntensity: 0.85,
+    metalness: 0.85,
+    roughness: 0.2,
+  },
+  gold: {
+    id: 'gold',
+    name: 'Gold Ops',
+    primary: 0xf59e0b,
+    secondary: 0x1e293b,
+    emissive: 0xfbbf24,
+    emissiveIntensity: 0.2,
+    metalness: 0.96,
+    roughness: 0.14,
+  },
+  crimson: {
+    id: 'crimson',
+    name: 'Crimson Blood',
+    primary: 0x991b1b,
+    secondary: 0x18181b,
+    emissive: 0xef4444,
+    emissiveIntensity: 0.45,
+    metalness: 0.72,
+    roughness: 0.25,
+  },
+  arctic: {
+    id: 'arctic',
+    name: 'Arctic Frost',
+    primary: 0xe2e8f0,
+    secondary: 0x38bdf8,
+    emissive: 0x38bdf8,
+    emissiveIntensity: 0.25,
+    metalness: 0.55,
+    roughness: 0.28,
+  },
+};
 
 export interface WeaponSpec {
   id: WeaponId;
@@ -80,15 +145,63 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
 
 export const WEAPON_ORDER: WeaponId[] = ['ak47', 'awp', 'deagle'];
 
-export function createWeaponViewModel(id: WeaponId): {
+function addTacticalArms(group: THREE.Group, isPistol: boolean) {
+  const sleeveMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    roughness: 0.85,
+    metalness: 0.1,
+  });
+  const gloveMat = new THREE.MeshStandardMaterial({
+    color: 0x111827,
+    roughness: 0.7,
+    metalness: 0.2,
+  });
+
+  // Right trigger hand & forearm
+  const rightArm = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.085, 0.34), sleeveMat);
+  rightArm.position.set(0.06, -0.17, 0.27);
+  rightArm.rotation.set(0.18, -0.22, 0);
+
+  const rightGlove = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.08, 0.11), gloveMat);
+  rightGlove.position.set(0.01, -0.1, 0.12);
+
+  group.add(rightArm, rightGlove);
+
+  if (!isPistol) {
+    // Left support hand & forearm
+    const leftArm = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.08, 0.34), sleeveMat);
+    leftArm.position.set(-0.16, -0.14, 0.02);
+    leftArm.rotation.set(0.12, 0.45, 0);
+
+    const leftGlove = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.07, 0.11), gloveMat);
+    leftGlove.position.set(-0.02, -0.05, -0.18);
+
+    group.add(leftArm, leftGlove);
+  }
+}
+
+export function createWeaponViewModel(
+  id: WeaponId,
+  skinId: WeaponSkinId = 'default'
+): {
   group: THREE.Group;
   muzzlePoint: THREE.Object3D;
+  muzzleFlash: THREE.Mesh;
 } {
+  const skin = WEAPON_SKINS[skinId];
   const group = new THREE.Group();
-  const gunMetal = new THREE.MeshStandardMaterial({
-    color: 0x262b35,
-    metalness: 0.78,
-    roughness: 0.32,
+
+  const primaryMat = new THREE.MeshStandardMaterial({
+    color: skin.primary,
+    metalness: skin.metalness,
+    roughness: skin.roughness,
+  });
+  const accentMat = new THREE.MeshStandardMaterial({
+    color: skin.secondary,
+    emissive: skin.emissive,
+    emissiveIntensity: skin.emissiveIntensity,
+    metalness: 0.35,
+    roughness: 0.45,
   });
   const darkPolymer = new THREE.MeshStandardMaterial({
     color: 0x15181f,
@@ -99,20 +212,15 @@ export function createWeaponViewModel(id: WeaponId): {
   const muzzlePoint = new THREE.Object3D();
 
   if (id === 'ak47') {
-    const woodMat = new THREE.MeshStandardMaterial({
-      color: 0x7c3f1d,
-      metalness: 0.1,
-      roughness: 0.65,
-    });
-    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.44), gunMetal);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, 0.38, 10), gunMetal);
+    const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.44), primaryMat);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, 0.38, 10), primaryMat);
     barrel.rotation.x = Math.PI / 2;
     barrel.position.set(0, 0.02, -0.38);
 
-    const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.075, 0.22), woodMat);
+    const handguard = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.075, 0.22), accentMat);
     handguard.position.set(0, -0.005, -0.25);
 
-    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.09, 0.24), woodMat);
+    const stock = new THREE.Mesh(new THREE.BoxGeometry(0.065, 0.09, 0.24), accentMat);
     stock.position.set(0, -0.02, 0.32);
 
     const mag = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.2, 0.085), darkPolymer);
@@ -123,16 +231,34 @@ export function createWeaponViewModel(id: WeaponId): {
     grip.position.set(0, -0.1, 0.12);
     grip.rotation.x = -0.22;
 
+    // Holographic Red-Dot Sight
+    const sightBase = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.025, 0.09), darkPolymer);
+    sightBase.position.set(0, 0.062, -0.02);
+    const sightHood = new THREE.Mesh(
+      new THREE.BoxGeometry(0.048, 0.045, 0.05),
+      new THREE.MeshStandardMaterial({
+        color: 0x111827,
+        transparent: true,
+        opacity: 0.55,
+      })
+    );
+    sightHood.position.set(0, 0.095, -0.02);
+    const redDot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.004, 8, 8),
+      new THREE.MeshBasicMaterial({ color: 0xff2a2a })
+    );
+    redDot.position.set(0, 0.095, -0.02);
+
     muzzlePoint.position.set(0, 0.02, -0.58);
-    group.add(receiver, barrel, handguard, stock, mag, grip, muzzlePoint);
+    group.add(receiver, barrel, handguard, stock, mag, grip, sightBase, sightHood, redDot, muzzlePoint);
+    addTacticalArms(group, false);
   } else if (id === 'awp') {
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: 0x364d36,
-      metalness: 0.2,
-      roughness: 0.55,
-    });
+    const bodyMat = skinId === 'default'
+      ? new THREE.MeshStandardMaterial({ color: 0x364d36, metalness: 0.25, roughness: 0.52 })
+      : accentMat;
+
     const chassis = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.1, 0.52), bodyMat);
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.55, 12), gunMetal);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.022, 0.55, 12), primaryMat);
     barrel.rotation.x = Math.PI / 2;
     barrel.position.set(0, 0.025, -0.48);
 
@@ -142,7 +268,13 @@ export function createWeaponViewModel(id: WeaponId): {
 
     const scopeLens = new THREE.Mesh(
       new THREE.CylinderGeometry(0.032, 0.032, 0.04, 14),
-      new THREE.MeshStandardMaterial({ color: 0x0ea5e9, metalness: 0.9, roughness: 0.1 })
+      new THREE.MeshStandardMaterial({
+        color: 0x0ea5e9,
+        emissive: 0x0ea5e9,
+        emissiveIntensity: 0.4,
+        metalness: 0.9,
+        roughness: 0.1,
+      })
     );
     scopeLens.rotation.x = Math.PI / 2;
     scopeLens.position.set(0, 0.095, -0.18);
@@ -152,14 +284,14 @@ export function createWeaponViewModel(id: WeaponId): {
 
     muzzlePoint.position.set(0, 0.025, -0.77);
     group.add(chassis, barrel, scopeTube, scopeLens, mag, muzzlePoint);
+    addTacticalArms(group, false);
   } else {
-    const chromeMat = new THREE.MeshStandardMaterial({
-      color: 0xcbd5e1,
-      metalness: 0.92,
-      roughness: 0.18,
-    });
-    const slide = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.065, 0.27), chromeMat);
-    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.035, 0.22), darkPolymer);
+    const slideMat = skinId === 'default'
+      ? new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.92, roughness: 0.18 })
+      : primaryMat;
+
+    const slide = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.065, 0.27), slideMat);
+    const frame = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.035, 0.22), accentMat);
     frame.position.set(0, -0.045, 0.02);
 
     const grip = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.13, 0.07), darkPolymer);
@@ -168,7 +300,16 @@ export function createWeaponViewModel(id: WeaponId): {
 
     muzzlePoint.position.set(0, 0.01, -0.16);
     group.add(slide, frame, grip, muzzlePoint);
+    addTacticalArms(group, true);
   }
 
-  return { group, muzzlePoint };
+  const muzzleFlash = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.07, 0),
+    new THREE.MeshBasicMaterial({ color: 0xffd166 })
+  );
+  muzzleFlash.position.copy(muzzlePoint.position);
+  muzzleFlash.visible = false;
+  group.add(muzzleFlash);
+
+  return { group, muzzlePoint, muzzleFlash };
 }
