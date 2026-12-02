@@ -3,10 +3,14 @@ import * as THREE from 'three';
 import { Bot, Copy, Check, Wifi, Crosshair } from 'lucide-react';
 import {
   buildTacticalArena,
+  loadDust2Map,
+  resolveMeshCollisions,
   spawnBulletDecal,
+  type ArenaMapData,
   type BoxCollider,
   type BulletDecal,
 } from './map';
+import { loadGlbAsset, normalizeCharacterModel } from './glbLoader';
 import { createPostProcessing, createTacticalSkybox } from './graphics';
 import {
   WEAPONS,
@@ -71,52 +75,46 @@ function createOperatorMesh(id: string, colorHex: number): {
   bodyMesh: THREE.Mesh;
 } {
   const group = new THREE.Group();
+  const placeholderGroup = new THREE.Group();
+  group.add(placeholderGroup);
 
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: colorHex,
-    roughness: 0.55,
-    metalness: 0.2,
-  });
-  const vestMat = new THREE.MeshStandardMaterial({
-    color: 0x1e2430,
-    roughness: 0.7,
-  });
-  const headMat = new THREE.MeshStandardMaterial({
-    color: 0xd9b391,
-    roughness: 0.6,
-  });
-  const helmetMat = new THREE.MeshStandardMaterial({
-    color: 0x222936,
-    roughness: 0.4,
-    metalness: 0.4,
+  const hitboxMat = new THREE.MeshBasicMaterial({
+    transparent: true,
+    opacity: 0,
+    depthWrite: false,
   });
 
-  const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.15, 0.45), bodyMat);
-  bodyMesh.position.y = 0.9;
-  bodyMesh.castShadow = true;
+  const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.75, 1.25, 0.5), hitboxMat);
+  bodyMesh.position.y = 0.85;
   bodyMesh.userData = { entityId: id, isHead: false };
 
-  const vest = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.65, 0.5), vestMat);
-  vest.position.y = 1.05;
-  vest.castShadow = true;
-  vest.userData = { entityId: id, isHead: false };
-
-  const headMesh = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.42, 0.42), headMat);
-  headMesh.position.y = 1.72;
-  headMesh.castShadow = true;
+  const headMesh = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.45, 0.45), hitboxMat);
+  headMesh.position.y = 1.65;
   headMesh.userData = { entityId: id, isHead: true };
 
-  const helmet = new THREE.Mesh(new THREE.BoxGeometry(0.47, 0.22, 0.47), helmetMat);
-  helmet.position.y = 1.86;
-  helmet.userData = { entityId: id, isHead: true };
-
-  const gun = new THREE.Mesh(
-    new THREE.BoxGeometry(0.1, 0.12, 0.75),
-    new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.75, roughness: 0.28 })
+  // Placeholder visual enquanto bot_mask.glb carrega
+  const bodyVis = new THREE.Mesh(
+    new THREE.BoxGeometry(0.7, 1.15, 0.45),
+    new THREE.MeshStandardMaterial({ color: colorHex, roughness: 0.55 })
   );
-  gun.position.set(0.32, 1.25, -0.35);
+  bodyVis.position.y = 0.9;
+  const headVis = new THREE.Mesh(
+    new THREE.BoxGeometry(0.4, 0.4, 0.4),
+    new THREE.MeshStandardMaterial({ color: 0xd9b391, roughness: 0.6 })
+  );
+  headVis.position.y = 1.68;
+  placeholderGroup.add(bodyVis, headVis);
 
-  group.add(bodyMesh, vest, headMesh, helmet, gun);
+  group.add(bodyMesh, headMesh);
+
+  void loadGlbAsset('./models/bot_mask.glb').then((raw) => {
+    const model = normalizeCharacterModel(raw, 1.82);
+    // Rotaciona se necessário para olhar na direção -Z
+    model.rotation.y = Math.PI;
+    placeholderGroup.visible = false;
+    group.add(model);
+  }).catch(() => {});
+
   return { group, headMesh, bodyMesh };
 }
 
@@ -168,6 +166,7 @@ export default function BugGGame() {
   const [roomCode, setRoomCode] = useState('BUGG-101');
   const [copied, setCopied] = useState(false);
   const [peerCount, setPeerCount] = useState(0);
+  const [mapStatus, setMapStatus] = useState('Carregando mapa Dust2 3D...');
 
   // HUD state
   const [hp, setHp] = useState(100);
@@ -232,7 +231,31 @@ export default function BugGGame() {
       container.clientHeight
     );
 
-    const arena = buildTacticalArena(scene);
+    let arena: ArenaMapData = buildTacticalArena(scene);
+    let disposed = false;
+
+    void loadDust2Map(scene)
+      .then((dust2) => {
+        if (disposed) return;
+        if (arena.rootGroup) {
+          scene.remove(arena.rootGroup);
+        }
+        arena = dust2;
+        playerPos.copy(arena.spawnPoints[0]);
+        setMapStatus('Mapa: Dust2 3D (GLB)');
+        // Reposiciona bots nos spawns reais da Dust2
+        let botIdx = 0;
+        entities.forEach((ent) => {
+          if (ent.isBot) {
+            const sp = arena.spawnPoints[(botIdx + 1) % arena.spawnPoints.length];
+            ent.group.position.set(sp.x, sp.y - 1.65, sp.z);
+            botIdx++;
+          }
+        });
+      })
+      .catch(() => {
+        if (!disposed) setMapStatus('Mapa: Arena Tática');
+      });
 
     // Viewmodels
     const viewModelAnchor = new THREE.Group();
@@ -846,15 +869,25 @@ export default function BugGGame() {
       playerVel.y -= 20 * dt;
       playerPos.addScaledVector(playerVel, dt);
 
-      if (playerPos.y <= 1.65) {
-        playerPos.y = 1.65;
-        playerVel.y = 0;
-        onGround = true;
-      }
-
-      if (resolveCircleCollisions(playerPos, 0.45, arena.colliders)) {
-        playerVel.y = Math.max(0, playerVel.y);
-        onGround = true;
+      if (arena.isMeshMap) {
+        const res = resolveMeshCollisions(playerPos, 0.48, arena.wallMeshes);
+        if (res.grounded) {
+          playerVel.y = Math.max(0, playerVel.y);
+          onGround = true;
+        } else if (playerPos.y < -15) {
+          playerPos.copy(arena.spawnPoints[0]);
+          playerVel.set(0, 0, 0);
+        }
+      } else {
+        if (playerPos.y <= 1.65) {
+          playerPos.y = 1.65;
+          playerVel.y = 0;
+          onGround = true;
+        }
+        if (resolveCircleCollisions(playerPos, 0.45, arena.colliders)) {
+          playerVel.y = Math.max(0, playerVel.y);
+          onGround = true;
+        }
       }
 
       camera.position.copy(playerPos);
@@ -949,8 +982,13 @@ export default function BugGGame() {
         const moveVec = dist > 12 ? dirFlat.addScaledVector(strafe, 0.5) : strafe;
         const botPos = ent.group.position.clone().add(new THREE.Vector3(0, 1.65, 0));
         botPos.addScaledVector(moveVec.normalize(), 3.6 * dt);
-        resolveCircleCollisions(botPos, 0.45, arena.colliders);
-        ent.group.position.set(botPos.x, 0, botPos.z);
+        if (arena.isMeshMap) {
+          resolveMeshCollisions(botPos, 0.45, arena.wallMeshes);
+          ent.group.position.set(botPos.x, botPos.y - 1.65, botPos.z);
+        } else {
+          resolveCircleCollisions(botPos, 0.45, arena.colliders);
+          ent.group.position.set(botPos.x, 0, botPos.z);
+        }
 
         if (now >= ent.nextShotAt && dist < 38 && playerHp > 0) {
           ent.nextShotAt = now + 950 + Math.random() * 750;
@@ -1037,6 +1075,7 @@ export default function BugGGame() {
     animId = requestAnimationFrame(animate);
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(animId);
       net.disconnect();
       window.removeEventListener('keydown', onKeyDown);
@@ -1205,7 +1244,7 @@ export default function BugGGame() {
             <div className="bugg-lobby-header">
               <div>
                 <h2 className="bugg-lobby-title">BUGG • TACTICAL FPS</h2>
-                <div className="bugg-lobby-sub">WebGL2 • Bloom • Skins • Radar • Granadas</div>
+                <div className="bugg-lobby-sub">{mapStatus} • Skins • Radar • Online P2P</div>
               </div>
               <Crosshair size={28} color="#ff5a1f" />
             </div>

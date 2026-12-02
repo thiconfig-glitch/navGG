@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { makePbrBumpMap } from './graphics';
+import { loadGlbAsset } from './glbLoader';
 
 export interface BoxCollider {
   minX: number;
@@ -14,6 +15,8 @@ export interface ArenaMapData {
   colliders: BoxCollider[];
   wallMeshes: THREE.Object3D[];
   spawnPoints: THREE.Vector3[];
+  rootGroup?: THREE.Group;
+  isMeshMap?: boolean;
 }
 
 export interface BulletDecal {
@@ -79,33 +82,6 @@ function makeCrateTexture(bg: string, stripe: string): THREE.CanvasTexture {
   return tex;
 }
 
-function makeSiteMarker(label: string, color: string): THREE.Mesh {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d')!;
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 10;
-  ctx.strokeRect(18, 18, 220, 220);
-  ctx.fillStyle = color;
-  ctx.font = 'bold 140px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, 128, 134);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.MeshBasicMaterial({
-    map: tex,
-    transparent: true,
-    opacity: 0.55,
-    depthWrite: false,
-  });
-  const mesh = new THREE.Mesh(new THREE.PlaneGeometry(5.5, 5.5), mat);
-  mesh.rotation.x = -Math.PI / 2;
-  return mesh;
-}
-
 export function spawnBulletDecal(
   scene: THREE.Scene,
   point: THREE.Vector3,
@@ -134,23 +110,71 @@ export function spawnBulletDecal(
   }
 }
 
-export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
-  const colliders: BoxCollider[] = [];
-  const wallMeshes: THREE.Object3D[] = [];
+const _raycaster = new THREE.Raycaster();
+const _down = new THREE.Vector3(0, -1, 0);
+const _wallDirs = Array.from({ length: 8 }, (_, i) => {
+  const a = (i / 8) * Math.PI * 2;
+  return new THREE.Vector3(Math.cos(a), 0, Math.sin(a));
+});
 
-  scene.fog = new THREE.FogExp2(0x101724, 0.0095);
+/**
+ * Colisão universal por Raycast para mapas .glb (rampas, escadas, caixas e paredes).
+ */
+export function resolveMeshCollisions(
+  pos: THREE.Vector3,
+  radius: number,
+  wallMeshes: THREE.Object3D[]
+): { grounded: boolean; groundY: number } {
+  let grounded = false;
+  let groundY = -999;
 
-  const hemi = new THREE.HemisphereLight(0xa5c9ff, 0x2a241e, 0.78);
+  // 1. Raycast para baixo (chão / rampa / caixa)
+  const originDown = new THREE.Vector3(pos.x, pos.y - 0.35, pos.z);
+  _raycaster.set(originDown, _down);
+  _raycaster.far = 3.2;
+  const downHits = _raycaster.intersectObjects(wallMeshes, false);
+  if (downHits.length > 0) {
+    groundY = downHits[0].point.y;
+    const targetEyeY = groundY + 1.65;
+    if (pos.y <= targetEyeY + 0.15) {
+      pos.y = targetEyeY;
+      grounded = true;
+    }
+  }
+
+  // 2. Raycast horizontal em 8 direções (na altura do tronco)
+  const chestOrigin = new THREE.Vector3(pos.x, pos.y - 0.75, pos.z);
+  _raycaster.far = radius;
+  for (const dir of _wallDirs) {
+    _raycaster.set(chestOrigin, dir);
+    const hits = _raycaster.intersectObjects(wallMeshes, false);
+    if (hits.length > 0 && hits[0].distance < radius) {
+      const push = radius - hits[0].distance;
+      pos.x -= dir.x * push;
+      pos.z -= dir.z * push;
+    }
+  }
+
+  return { grounded, groundY };
+}
+
+/**
+ * Carrega o mapa real Dust2 (.glb) com iluminação estilo CS2 e colisão de malha.
+ */
+export async function loadDust2Map(scene: THREE.Scene): Promise<ArenaMapData> {
+  scene.fog = new THREE.FogExp2(0xd9c2a3, 0.0055);
+
+  const hemi = new THREE.HemisphereLight(0xfff3e0, 0x4a3f35, 1.05);
   scene.add(hemi);
 
-  const sun = new THREE.DirectionalLight(0xffe6cc, 2.1);
-  sun.position.set(28, 42, 22);
+  const sun = new THREE.DirectionalLight(0xfff0d4, 2.4);
+  sun.position.set(35, 55, 25);
   sun.castShadow = true;
   sun.shadow.mapSize.width = 2048;
   sun.shadow.mapSize.height = 2048;
   sun.shadow.camera.near = 2;
-  sun.shadow.camera.far = 120;
-  const d = 42;
+  sun.shadow.camera.far = 160;
+  const d = 55;
   sun.shadow.camera.left = -d;
   sun.shadow.camera.right = d;
   sun.shadow.camera.top = d;
@@ -158,15 +182,92 @@ export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
   sun.shadow.bias = -0.0005;
   scene.add(sun);
 
-  const siteALight = new THREE.PointLight(0xff6b2c, 22, 26);
-  siteALight.position.set(-18, 5.5, -14);
-  scene.add(siteALight);
+  const mapGroup = await loadGlbAsset('./models/dust2_a.webp.glb');
 
-  const siteBLight = new THREE.PointLight(0x22d3ee, 22, 26);
-  siteBLight.position.set(18, 5.5, 14);
-  scene.add(siteBLight);
+  // Auto-normaliza escala se o modelo estiver muito grande ou pequeno
+  const rawBox = new THREE.Box3().setFromObject(mapGroup);
+  const rawSize = new THREE.Vector3();
+  const rawCenter = new THREE.Vector3();
+  rawBox.getSize(rawSize);
+  rawBox.getCenter(rawCenter);
 
-  // PBR Ground
+  const maxHoriz = Math.max(rawSize.x, rawSize.z);
+  if (maxHoriz > 160 || maxHoriz < 25) {
+    const scale = 82 / Math.max(maxHoriz, 1);
+    mapGroup.scale.setScalar(scale);
+  }
+
+  const box = new THREE.Box3().setFromObject(mapGroup);
+  const center = new THREE.Vector3();
+  box.getCenter(center);
+  mapGroup.position.x -= center.x;
+  mapGroup.position.z -= center.z;
+  mapGroup.position.y -= box.min.y;
+
+  scene.add(mapGroup);
+
+  const wallMeshes: THREE.Object3D[] = [];
+  mapGroup.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      wallMeshes.push(obj);
+    }
+  });
+
+  // Descobre pontos de spawn válidos sobre o piso real da Dust2
+  const finalBox = new THREE.Box3().setFromObject(mapGroup);
+  const spanX = (finalBox.max.x - finalBox.min.x) * 0.32;
+  const spanZ = (finalBox.max.z - finalBox.min.z) * 0.32;
+  const candidates = [
+    [0, 0],
+    [-spanX, spanZ],
+    [spanX, -spanZ],
+    [-spanX, -spanZ],
+    [spanX, spanZ],
+    [0, spanZ * 0.7],
+    [0, -spanZ * 0.7],
+  ];
+
+  const spawnPoints: THREE.Vector3[] = [];
+  const probeRay = new THREE.Raycaster();
+  for (const [cx, cz] of candidates) {
+    probeRay.set(new THREE.Vector3(cx, finalBox.max.y + 5, cz), _down);
+    probeRay.far = 80;
+    const hits = probeRay.intersectObjects(wallMeshes, false);
+    if (hits.length > 0 && hits[0].point.y < finalBox.max.y - 1.5) {
+      spawnPoints.push(new THREE.Vector3(cx, hits[0].point.y + 1.8, cz));
+    }
+  }
+
+  if (spawnPoints.length === 0) {
+    spawnPoints.push(new THREE.Vector3(0, finalBox.min.y + 4, 0));
+  }
+
+  return {
+    colliders: [],
+    wallMeshes,
+    spawnPoints,
+    rootGroup: mapGroup,
+    isMeshMap: true,
+  };
+}
+
+export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
+  const colliders: BoxCollider[] = [];
+  const wallMeshes: THREE.Object3D[] = [];
+  const rootGroup = new THREE.Group();
+
+  scene.fog = new THREE.FogExp2(0x101724, 0.0095);
+
+  const hemi = new THREE.HemisphereLight(0xa5c9ff, 0x2a241e, 0.78);
+  rootGroup.add(hemi);
+
+  const sun = new THREE.DirectionalLight(0xffe6cc, 2.1);
+  sun.position.set(28, 42, 22);
+  sun.castShadow = true;
+  sun.shadow.mapSize.width = 2048;
+  sun.shadow.mapSize.height = 2048;
+  rootGroup.add(sun);
+
   const floorBump = makePbrBumpMap(1, 24);
   const floorTex = makeGridTexture('#232934', '#313a49', 26);
   const floorMat = new THREE.MeshStandardMaterial({
@@ -179,22 +280,12 @@ export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(76, 76), floorMat);
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
-  scene.add(floor);
+  rootGroup.add(floor);
   wallMeshes.push(floor);
 
-  // Site floor decals
-  const markerA = makeSiteMarker('A', '#ff5a1f');
-  markerA.position.set(-19, 0.02, -11);
-  scene.add(markerA);
-
-  const markerB = makeSiteMarker('B', '#22d3ee');
-  markerB.position.set(19, 0.02, 11);
-  scene.add(markerB);
-
   const wallBump = makePbrBumpMap(1.2, 4);
-  const wallTex = makeGridTexture('#363d4a', '#242933', 6);
   const wallMat = new THREE.MeshStandardMaterial({
-    map: wallTex,
+    map: makeGridTexture('#363d4a', '#242933', 6),
     bumpMap: wallBump,
     bumpScale: 0.05,
     roughness: 0.72,
@@ -203,24 +294,8 @@ export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
 
   const crateOrangeMat = new THREE.MeshStandardMaterial({
     map: makeCrateTexture('#7c5234', '#ff5a1f'),
-    bumpMap: wallBump,
-    bumpScale: 0.03,
     roughness: 0.68,
     metalness: 0.18,
-  });
-
-  const crateMetalMat = new THREE.MeshStandardMaterial({
-    map: makeCrateTexture('#334155', '#38bdf8'),
-    bumpMap: wallBump,
-    bumpScale: 0.02,
-    roughness: 0.36,
-    metalness: 0.68,
-  });
-
-  const barrelRedMat = new THREE.MeshStandardMaterial({
-    color: 0xb91c1c,
-    roughness: 0.35,
-    metalness: 0.65,
   });
 
   const addBox = (
@@ -236,7 +311,7 @@ export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
     mesh.position.set(x, y, z);
     mesh.castShadow = true;
     mesh.receiveShadow = true;
-    scene.add(mesh);
+    rootGroup.add(mesh);
     wallMeshes.push(mesh);
     colliders.push({
       minX: x - w / 2,
@@ -248,72 +323,24 @@ export function buildTacticalArena(scene: THREE.Scene): ArenaMapData {
     });
   };
 
-  const addBarrel = (x: number, z: number) => {
-    const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.55, 1.35, 14), barrelRedMat);
-    mesh.position.set(x, 0.675, z);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    scene.add(mesh);
-    wallMeshes.push(mesh);
-    colliders.push({
-      minX: x - 0.55,
-      maxX: x + 0.55,
-      minY: 0,
-      maxY: 1.35,
-      minZ: z - 0.55,
-      maxZ: z + 0.55,
-    });
-  };
-
-  // Perimeter Walls
   addBox(0, 3.5, -36, 74, 7, 2, wallMat);
   addBox(0, 3.5, 36, 74, 7, 2, wallMat);
   addBox(-36, 3.5, 0, 2, 7, 74, wallMat);
   addBox(36, 3.5, 0, 2, 7, 74, wallMat);
-
-  // Mid Tactical Structures
-  addBox(-4.5, 2.5, 0, 3, 5, 10, wallMat);
-  addBox(4.5, 2.5, 0, 3, 5, 10, wallMat);
   addBox(0, 1.1, 0, 2.2, 2.2, 2.2, crateOrangeMat);
 
-  // Site A
-  addBox(-18, 1.3, -16, 2.6, 2.6, 2.6, crateOrangeMat);
-  addBox(-20.8, 1.3, -16, 2.6, 2.6, 2.6, crateOrangeMat);
-  addBox(-19.4, 3.9, -16, 2.4, 2.6, 2.4, crateOrangeMat);
-  addBox(-14, 2.2, -24, 10, 4.4, 2, wallMat);
-  addBox(-25, 1.2, -9, 3, 2.4, 3, crateMetalMat);
-  addBarrel(-15.5, -15.5);
-  addBarrel(-22.5, -13);
+  scene.add(rootGroup);
 
-  // Site B
-  addBox(18, 1.3, 16, 2.6, 2.6, 2.6, crateMetalMat);
-  addBox(20.8, 1.3, 16, 2.6, 2.6, 2.6, crateMetalMat);
-  addBox(19.4, 3.9, 16, 2.4, 2.6, 2.4, crateMetalMat);
-  addBox(14, 2.2, 24, 10, 4.4, 2, wallMat);
-  addBox(25, 1.2, 9, 3, 2.4, 3, crateOrangeMat);
-  addBarrel(15.5, 15.5);
-  addBarrel(22.5, 13);
-
-  // Long Lanes & Sniper Cover
-  addBox(-18, 2.5, 14, 8, 5, 2.2, wallMat);
-  addBox(18, 2.5, -14, 8, 5, 2.2, wallMat);
-  addBox(-12, 1.0, 20, 2.4, 2.0, 2.4, crateOrangeMat);
-  addBox(12, 1.0, -20, 2.4, 2.0, 2.4, crateMetalMat);
-  addBarrel(-6.5, 6);
-  addBarrel(6.5, -6);
-
-  // Elevated Sniper Platform (Center-North)
-  addBox(0, 1.0, -24, 12, 2.0, 6, wallMat);
-  addBox(-7.5, 0.5, -24, 3, 1.0, 4, crateMetalMat);
-
-  const spawnPoints = [
-    new THREE.Vector3(-28, 1.7, 26),
-    new THREE.Vector3(28, 1.7, -26),
-    new THREE.Vector3(-28, 1.7, -26),
-    new THREE.Vector3(28, 1.7, 26),
-    new THREE.Vector3(0, 1.7, 28),
-    new THREE.Vector3(0, 3.7, -24),
-  ];
-
-  return { colliders, wallMeshes, spawnPoints };
+  return {
+    colliders,
+    wallMeshes,
+    spawnPoints: [
+      new THREE.Vector3(-24, 1.7, 22),
+      new THREE.Vector3(24, 1.7, -22),
+      new THREE.Vector3(-24, 1.7, -22),
+      new THREE.Vector3(24, 1.7, 22),
+    ],
+    rootGroup,
+    isMeshMap: false,
+  };
 }

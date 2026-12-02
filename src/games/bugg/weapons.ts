@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { loadGlbAsset, normalizeWeaponModel } from './glbLoader';
 
 export type WeaponId = 'ak47' | 'awp' | 'deagle';
 export type WeaponSkinId = 'default' | 'neon' | 'gold' | 'crimson' | 'arctic';
@@ -210,6 +211,8 @@ export function createWeaponViewModel(
   });
 
   const muzzlePoint = new THREE.Object3D();
+  const gunBodyGroup = new THREE.Group();
+  group.add(gunBodyGroup);
 
   if (id === 'ak47') {
     const receiver = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.1, 0.44), primaryMat);
@@ -231,27 +234,26 @@ export function createWeaponViewModel(
     grip.position.set(0, -0.1, 0.12);
     grip.rotation.x = -0.22;
 
-    // Holographic Red-Dot Sight
-    const sightBase = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.025, 0.09), darkPolymer);
-    sightBase.position.set(0, 0.062, -0.02);
-    const sightHood = new THREE.Mesh(
-      new THREE.BoxGeometry(0.048, 0.045, 0.05),
-      new THREE.MeshStandardMaterial({
-        color: 0x111827,
-        transparent: true,
-        opacity: 0.55,
-      })
-    );
-    sightHood.position.set(0, 0.095, -0.02);
-    const redDot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.004, 8, 8),
-      new THREE.MeshBasicMaterial({ color: 0xff2a2a })
-    );
-    redDot.position.set(0, 0.095, -0.02);
-
     muzzlePoint.position.set(0, 0.02, -0.58);
-    group.add(receiver, barrel, handguard, stock, mag, grip, sightBase, sightHood, redDot, muzzlePoint);
+    gunBodyGroup.add(receiver, barrel, handguard, stock, mag, grip);
+    group.add(muzzlePoint);
     addTacticalArms(group, false);
+
+    void loadGlbAsset('./models/ak47.glb').then((raw) => {
+      const normalized = normalizeWeaponModel(raw, 0.85);
+      if (skinId !== 'default') {
+        normalized.traverse((obj) => {
+          const m = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+          if (m && m.color) {
+            m.color.lerp(new THREE.Color(skin.primary), 0.35);
+            m.emissive = new THREE.Color(skin.emissive);
+            m.emissiveIntensity = skin.emissiveIntensity * 0.25;
+          }
+        });
+      }
+      gunBodyGroup.clear();
+      gunBodyGroup.add(normalized);
+    }).catch(() => {});
   } else if (id === 'awp') {
     const bodyMat = skinId === 'default'
       ? new THREE.MeshStandardMaterial({ color: 0x364d36, metalness: 0.25, roughness: 0.52 })
@@ -283,8 +285,25 @@ export function createWeaponViewModel(
     mag.position.set(0, -0.09, -0.05);
 
     muzzlePoint.position.set(0, 0.025, -0.77);
-    group.add(chassis, barrel, scopeTube, scopeLens, mag, muzzlePoint);
+    gunBodyGroup.add(chassis, barrel, scopeTube, scopeLens, mag);
+    group.add(muzzlePoint);
     addTacticalArms(group, false);
+
+    void loadGlbAsset('./models/awp.glb').then((raw) => {
+      const normalized = normalizeWeaponModel(raw, 1.08);
+      if (skinId !== 'default') {
+        normalized.traverse((obj) => {
+          const m = (obj as THREE.Mesh).material as THREE.MeshStandardMaterial | undefined;
+          if (m && m.color) {
+            m.color.lerp(new THREE.Color(skin.primary), 0.35);
+            m.emissive = new THREE.Color(skin.emissive);
+            m.emissiveIntensity = skin.emissiveIntensity * 0.25;
+          }
+        });
+      }
+      gunBodyGroup.clear();
+      gunBodyGroup.add(normalized);
+    }).catch(() => {});
   } else {
     const slideMat = skinId === 'default'
       ? new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.92, roughness: 0.18 })
@@ -299,7 +318,8 @@ export function createWeaponViewModel(
     grip.rotation.x = -0.22;
 
     muzzlePoint.position.set(0, 0.01, -0.16);
-    group.add(slide, frame, grip, muzzlePoint);
+    gunBodyGroup.add(slide, frame, grip);
+    group.add(muzzlePoint);
     addTacticalArms(group, true);
   }
 
